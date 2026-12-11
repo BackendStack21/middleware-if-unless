@@ -591,7 +591,7 @@ middleware.iff({
 
 If this package helps you, consider supporting its maintenance:
 
-- **PayPal:** https://www.paypal.me/kyberneees
+- **GitHub Sponsors:** https://github.com/sponsors/BackendStack21
 
 ---
 
