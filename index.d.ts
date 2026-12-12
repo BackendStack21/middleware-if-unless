@@ -54,6 +54,18 @@ export interface ExtendedMiddleware extends MiddlewareFunction {
  * Configuration options for the router instance.
  */
 export interface RouterOptions {
+  /**
+   * Match URLs case-sensitively. Defaults to `false`, like Express and restana,
+   * so that guards also run for case variants of the listed endpoints.
+   */
+  caseSensitive?: boolean;
+  /**
+   * Treat `/path` and `/path/` as the same route. Defaults to `true`, like
+   * Express and restana, so that guards also run for trailing-slash variants.
+   * Implemented by also registering each endpoint with (or without) one
+   * trailing slash, so `/admin/` keeps matching `/admin/*`.
+   */
+  ignoreTrailingSlash?: boolean;
   /** Default route handler function. */
   defaultRoute?: (req: any, res: any) => boolean;
   /** Additional router-specific options. */

@@ -1,6 +1,6 @@
 {
   "name": "middleware-if-unless",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "description": "Invokes connect-like middleware if / unless routing criteria matches. Inspired on express-unless module.",
   "main": "index.js",
   "scripts": {
@@ -39,7 +39,7 @@
     "supertest": "^7.2.2"
   },
   "dependencies": {
-    "find-my-way": "^9.5.0"
+    "find-my-way": "^9.10.2"
   },
   "overrides": {
     "diff": "^5.2.0",

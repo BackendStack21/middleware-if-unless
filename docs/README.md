@@ -96,7 +96,7 @@ Factory function that returns a middleware extender.
 
 **Parameters:**
 
-- `routerOptions` (object, optional): Configuration passed to the router. See [find-my-way options](https://www.npmjs.com/package/find-my-way#findmywayoptions)
+- `routerOptions` (object, optional): Configuration passed to the router. Defaults to `{ caseSensitive: false, ignoreTrailingSlash: true }` so matching follows Express and restana routing (see [Route Matching Semantics](#route-matching-semantics)). See [find-my-way options](https://www.npmjs.com/package/find-my-way#findmywayoptions)
 - `routerFactory` (function, optional): Custom router factory. Defaults to `find-my-way`
 
 **Returns:** A function that extends middleware with `iff` and `unless` methods
@@ -104,10 +104,10 @@ Factory function that returns a middleware extender.
 **Example:**
 
 ```js
-// With custom router options
+// With custom router options (e.g. strict matching for a case-sensitive host router)
 const iu = createIfUnless({
-  caseSensitive: false,
-  ignoreTrailingSlash: true,
+  caseSensitive: true,
+  ignoreTrailingSlash: false,
 });
 
 // With custom router factory
@@ -233,7 +233,7 @@ middleware.iff((req) => {
 
 ### 2. Array of Routes
 
-Provide an array of route patterns. Strings default to GET method.
+Provide an array of route patterns. Strings default to the GET method (and therefore HEAD, see [Route Matching Semantics](#route-matching-semantics)). Other methods such as POST are **not** matched by a plain string: when the middleware is an access control guard, list every method explicitly.
 
 ```js
 // Simple string routes (GET method inferred)
@@ -397,14 +397,62 @@ Pass options to customize the underlying router behavior:
 
 ```js
 const iu = createIfUnless({
-  caseSensitive: false, // Ignore case in route matching
-  ignoreTrailingSlash: true, // Treat /api and /api/ as same
+  caseSensitive: false, // Ignore case in route matching (default)
+  ignoreTrailingSlash: true, // Treat /api and /api/ as same (default)
   maxParamLength: 100, // Max length of URL parameters
   allowUnsafeRegex: false, // Disable unsafe regex patterns
 });
 ```
 
 See [find-my-way options](https://www.npmjs.com/package/find-my-way#findmywayoptions) for complete list.
+
+### Route Matching Semantics
+
+When `iff`/`unless` guards access to routes (authentication, authorization), the guard must match **every** URL that your web framework routes to the protected handler. Otherwise a request such as `GET /ADMIN/users` or `GET /admin/users/` reaches the handler while the guard is skipped.
+
+By default, endpoints are therefore matched like Express 4/5 and restana route requests:
+
+| Request variant                         | Matches endpoint `/admin/users`?          |
+| --------------------------------------- | ----------------------------------------- |
+| `/ADMIN/Users` (letter case)            | Yes (`caseSensitive: false`)              |
+| `/admin/users/` (one trailing slash)    | Yes (`ignoreTrailingSlash: true`)         |
+| `HEAD /admin/users` when GET is listed  | Yes (HEAD is always added to GET)         |
+| `/admin/users//` (two trailing slashes) | No (the host routers do not match it either) |
+
+Trailing slashes are handled by also registering each endpoint with (or without) one trailing slash, so wildcard endpoints keep matching their base path: `/admin/` still matches `/admin/*`. Optional parameters (`/a/:b?`) cover `/a`, `/a/`, `/a/x` and `/a/x/`. Route parameter values keep their original letter case (`/USERS/AbC` gives `req.params.id === 'AbC'`).
+
+**Fail closed:** when the route of a request cannot be determined reliably, the middleware **runs**, for `iff` and `unless` alike. This applies to:
+
+- malformed percent-encoding (e.g. `/users/%zz`) and params longer than `maxParamLength` (default 100)
+- request targets that do not start with `/` (absolute-form `http://host/path`, asterisk-form `*`)
+- a raw `#` in the request target
+- percent-encoded unreserved characters (letters, digits, `-._~`) in the path, e.g. `/%70ublic`, which web frameworks do not decode before routing
+- `%C4%B0` / `İ` (U+0130) in the path when matching is case-insensitive
+
+Query strings are not inspected, and ordinary encoded values such as `%20` or `%C3%A9` are not affected.
+
+**Caveats:**
+
+- String endpoints only match `GET` (and `HEAD`). When the middleware enforces access control, list every method explicitly.
+- Regex parameters (`/:id(^[a-z]+$)`) are matched exactly as written, regardless of `caseSensitive`.
+- If your host router is case-sensitive or strict about trailing slashes (for example a find-my-way based router with its defaults), mirror it, so that `unless` exclusions do not cover more URLs than the host treats as the same route:
+
+```js
+const iu = createIfUnless({ caseSensitive: true, ignoreTrailingSlash: false });
+```
+
+------------------------------------- | -------------------------------- |
+| `/ADMIN/Users` (letter case)          | Yes (`caseSensitive: false`)      |
+| `/admin/users/` (one trailing slash)  | Yes (`ignoreTrailingSlash: true`) |
+| `HEAD /admin/users` when GET is listed | Yes (HEAD is always added to GET) |
+
+Route parameter values keep their original letter case (`/USERS/AbC` gives `req.params.id === 'AbC'`).
+
+If your host router is case-sensitive or strict about trailing slashes (for example a find-my-way based router with its defaults), mirror it so that `unless` exclusions do not cover more URLs than the host treats as the same route:
+
+```js
+const iu = createIfUnless({ caseSensitive: true, ignoreTrailingSlash: false });
+```
 
 ---
 
@@ -548,7 +596,7 @@ Compared to [express-unless](https://www.npmjs.com/package/express-unless):
 **Solutions:**
 
 1. Check route pattern syntax - use `/api/*` not `/api/**`
-2. Verify HTTP method matches - strings default to GET
+2. Verify HTTP method matches - strings default to GET (and HEAD)
 3. Check condition order - all conditions must pass
 4. Use function matcher to debug: `req => { console.log(req.path); return true }`
 
