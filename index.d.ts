@@ -2,8 +2,8 @@
  * Represents a route endpoint configuration for middleware matching.
  */
 export interface RouteEndpoint {
-  /** HTTP methods to match. Defaults to ["GET"] if not specified. */
-  methods?: string[];
+  /** HTTP methods to match. Defaults to ["GET"] if not specified. GET also matches HEAD. */
+  methods?: string | string[];
   /** URL pattern to match against. Supports find-my-way route patterns. */
   url: string;
   /** Optional version constraint for the route. */
@@ -63,9 +63,14 @@ export interface RouterOptions {
    * Treat `/path` and `/path/` as the same route. Defaults to `true`, like
    * Express and restana, so that guards also run for trailing-slash variants.
    * Implemented by also registering each endpoint with (or without) one
-   * trailing slash, so `/admin/` keeps matching `/admin/*`.
+   * trailing slash.
    */
   ignoreTrailingSlash?: boolean;
+  /**
+   * Maximum length of a route parameter, counted on its percent-encoded form.
+   * Defaults to 8192. Longer parameters run the middleware (fail closed).
+   */
+  maxParamLength?: number;
   /** Default route handler function. */
   defaultRoute?: (req: any, res: any) => boolean;
   /** Additional router-specific options. */

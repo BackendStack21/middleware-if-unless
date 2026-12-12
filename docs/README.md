@@ -399,7 +399,7 @@ Pass options to customize the underlying router behavior:
 const iu = createIfUnless({
   caseSensitive: false, // Ignore case in route matching (default)
   ignoreTrailingSlash: true, // Treat /api and /api/ as same (default)
-  maxParamLength: 100, // Max length of URL parameters
+  maxParamLength: 8192, // Max length of URL parameters (default)
   allowUnsafeRegex: false, // Disable unsafe regex patterns
 });
 ```
@@ -408,47 +408,49 @@ See [find-my-way options](https://www.npmjs.com/package/find-my-way#findmywayopt
 
 ### Route Matching Semantics
 
-When `iff`/`unless` guards access to routes (authentication, authorization), the guard must match **every** URL that your web framework routes to the protected handler. Otherwise a request such as `GET /ADMIN/users` or `GET /admin/users/` reaches the handler while the guard is skipped.
+When `iff`/`unless` guards access to routes (authentication, authorization), the guard must match **every** request that your web framework routes to the protected handler. Otherwise a request such as `GET /ADMIN/users` or `GET /admin/users/` reaches the handler while the guard is skipped.
 
-By default, endpoints are therefore matched like Express 4/5 and restana route requests:
+By default, endpoints are therefore matched the way Express 4/5 and restana route requests:
 
-| Request variant                         | Matches endpoint `/admin/users`?          |
-| --------------------------------------- | ----------------------------------------- |
-| `/ADMIN/Users` (letter case)            | Yes (`caseSensitive: false`)              |
-| `/admin/users/` (one trailing slash)    | Yes (`ignoreTrailingSlash: true`)         |
-| `HEAD /admin/users` when GET is listed  | Yes (HEAD is always added to GET)         |
+| Request variant                         | Matches endpoint `/admin/users`?             |
+| --------------------------------------- | -------------------------------------------- |
+| `/ADMIN/Users` (letter case)            | Yes (`caseSensitive: false`)                 |
+| `/admin/users/` (one trailing slash)    | Yes (`ignoreTrailingSlash: true`)            |
+| `HEAD /admin/users` when GET is listed  | Yes (HEAD is always added to GET)            |
 | `/admin/users//` (two trailing slashes) | No (the host routers do not match it either) |
 
-Trailing slashes are handled by also registering each endpoint with (or without) one trailing slash, so wildcard endpoints keep matching their base path: `/admin/` still matches `/admin/*`. Optional parameters (`/a/:b?`) cover `/a`, `/a/`, `/a/x` and `/a/x/`. Route parameter values keep their original letter case (`/USERS/AbC` gives `req.params.id === 'AbC'`).
+- Trailing slashes are handled by also registering each endpoint with (or without) one trailing slash.
+- Optional parameters (`/a/:b?`) cover `/a`, `/a/`, `/a/x` and `/a/x/`.
+- Text after a param is matched case-insensitively too: `/files/:name.pdf` matches `/files/report.PDF`. In that case `req.params` is not set (`updateParams`), because lowercased values would differ from the ones the web framework passes to its handler.
+- Route parameter values otherwise keep their original letter case (`/USERS/AbC` gives `req.params.id === 'AbC'`).
+- Endpoints with non-ASCII characters or spaces may be written decoded or percent-encoded: `'/über-uns'` and `'/%C3%BCber-uns'` both match a request for `/%C3%BCber-uns`. Other percent-encoded characters (`'/%7Ejoe'`) only match as written: such endpoints are guarded by `iff` but never exempted by `unless`, because web frameworks route `/~joe` and `/%7Ejoe` differently.
 
-**Fail closed:** when the route of a request cannot be determined reliably, the middleware **runs**, for `iff` and `unless` alike. This applies to:
+#### Requests read in two ways
 
-- malformed percent-encoding (e.g. `/users/%zz`) and params longer than `maxParamLength` (default 100)
+Web frameworks route on the **raw** path: `/%70ublic` is not `/public` for Express or restana. find-my-way decodes the path first. When the path (before `?`) contains `%` or non-ASCII characters, the request is read both ways:
+
+- `iff` runs the middleware if **any** reading matches an endpoint;
+- `unless` skips the middleware only if **every** reading matches an endpoint.
+
+For example, `unless(['/public'])` runs the middleware for `/%70ublic`. Requests that do not involve a listed route are not affected: `/blog/caf%C3%A9` or `/assets/My%20File.png` never trigger an `iff(['/admin/*'])` guard. Query strings are not read.
+
+**Fail closed:** the middleware **runs**, for `iff` and `unless` alike, when web frameworks may route the request differently from what the endpoints say:
+
 - request targets that do not start with `/` (absolute-form `http://host/path`, asterisk-form `*`)
-- a raw `#` in the request target
-- percent-encoded unreserved characters (letters, digits, `-._~`) in the path, e.g. `/%70ublic`, which web frameworks do not decode before routing
-- `%C4%B0` / `İ` (U+0130) in the path when matching is case-insensitive
+- a `#`, whitespace, NBSP or BOM anywhere in the request target: Express then parses it with `url.parse()`, which turns `\` into `/` (`/admin\users#` is routed as `/admin/users`). Clients never send these characters.
+- empty params: `/users/` for `/users/:id`, `/docs/` for `/docs/*` (Express 5 routes it elsewhere), `/` for `/:page`. To exempt a directory index, list it explicitly: `unless(['/docs/*', '/docs/'])`
+- `//` for the endpoint `/` (Express 5 serves `/` for it, Express 4 and restana a `/*` route)
+- params longer than `maxParamLength` (default 8192, counted on the percent-encoded form)
 
-Query strings are not inspected, and ordinary encoded values such as `%20` or `%C3%A9` are not affected.
+This assumes the middleware is restrictive (authentication, authorization, rate limiting). For a permissive middleware such as CORS headers, such requests near a listed route also get the middleware.
 
 **Caveats:**
 
 - String endpoints only match `GET` (and `HEAD`). When the middleware enforces access control, list every method explicitly.
-- Regex parameters (`/:id(^[a-z]+$)`) are matched exactly as written, regardless of `caseSensitive`.
+- Regex parameters (`/:id(^[a-z]+$)`) are matched as written, then lowercased after a miss: write their character classes in lowercase (or `[a-zA-Z]`) so that they match the way Express 4 does (case-insensitively).
+- find-my-way cannot hold two different regex params at the same position. When matching is case-insensitive, endpoints such as `/u/:id(^[a-z]+$)` and `/U/:id(^[A-Z]+$)` are therefore rejected at startup.
+- restana (0http/trouter) does not escape `.` in routes and reads `:from-:to` as a single param: `/files/report.pdf` also serves `/files/reportXpdf`, and `/r/:from-:to` serves any segment. Avoid these patterns on restana, or guard such routes with a custom function.
 - If your host router is case-sensitive or strict about trailing slashes (for example a find-my-way based router with its defaults), mirror it, so that `unless` exclusions do not cover more URLs than the host treats as the same route:
-
-```js
-const iu = createIfUnless({ caseSensitive: true, ignoreTrailingSlash: false });
-```
-
-------------------------------------- | -------------------------------- |
-| `/ADMIN/Users` (letter case)          | Yes (`caseSensitive: false`)      |
-| `/admin/users/` (one trailing slash)  | Yes (`ignoreTrailingSlash: true`) |
-| `HEAD /admin/users` when GET is listed | Yes (HEAD is always added to GET) |
-
-Route parameter values keep their original letter case (`/USERS/AbC` gives `req.params.id === 'AbC'`).
-
-If your host router is case-sensitive or strict about trailing slashes (for example a find-my-way based router with its defaults), mirror it so that `unless` exclusions do not cover more URLs than the host treats as the same route:
 
 ```js
 const iu = createIfUnless({ caseSensitive: true, ignoreTrailingSlash: false });

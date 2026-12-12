@@ -1,4 +1,4 @@
-/* global describe, it */
+/* global describe, it, before, after */
 const expect = require('chai').expect
 const request = require('supertest')
 const iffUnless = require('../index')()
@@ -271,6 +271,7 @@ describe('middleware-if-unless', () => {
           { methods: ['GET'], url: '/v' }
         ]
       ]
+      configs.push([{ methods: ['GET'], url: '/*' }, { methods: ['HEAD'], url: '*' }])
       for (const endpoints of configs) {
         expect(() => iu(auth).iff(endpoints), JSON.stringify(endpoints)).to.not.throw()
       }
@@ -294,6 +295,50 @@ describe('middleware-if-unless', () => {
       expect(paramsFor(endpoints, '/users/1')).to.deep.equal({ id: '1' })
     })
 
+    it('should keep the param names of the endpoint that asks for params', () => {
+      const endpoints = ['/users/:id', { url: '/users/:userId/', updateParams: true }]
+
+      expect(paramsFor(endpoints, '/users/1/')).to.deep.equal({ userId: '1' })
+    })
+
+    it('should match the text after a param regardless of letter case', () => {
+      const auth = counter()
+      const iu = require('../index')()
+      const pair = iu(auth).iff(['/a/:b.png', '/a/:b.PNG'])
+      const pdf = iu(auth).iff(['/files/:name.pdf', '/range/:from-:to'])
+
+      expect(hitsFor(pair, auth, '/a/x.png')).to.equal(1)
+      expect(hitsFor(pair, auth, '/a/x.PNG')).to.equal(1)
+      expect(hitsFor(pdf, auth, '/files/report.PDF')).to.equal(1)
+      expect(hitsFor(pdf, auth, '/FILES/report.Pdf/')).to.equal(1)
+      expect(hitsFor(pdf, auth, '/files/report.txt')).to.equal(0)
+      expect(hitsFor(iu(auth).unless(['/files/:name.pdf']), auth, '/files/report.PDF')).to.equal(0)
+    })
+
+    it('should not set req.params from a case-insensitive comparison of the text after a param', () => {
+      const endpoints = [{ url: '/docs/:id.json', updateParams: true }]
+
+      // the host serves 'AbC': a lowercased value would differ from it
+      expect(paramsFor(endpoints, '/docs/AbC.JSON')).to.equal(undefined)
+      expect(paramsFor(endpoints, '/docs/AbC.json')).to.deep.equal({ id: 'AbC' })
+    })
+
+    it('should not let generated trailing-slash variants break registration', () => {
+      const findMyWay = require('find-my-way')
+      const trimming = (opts) => findMyWay({ ...opts, ignoreTrailingSlash: true })
+      const auth = counter()
+      let guarded
+      expect(() => { guarded = require('../index')({}, trimming)(auth).iff(['/secret', '/admin/*']) }).to.not.throw()
+      expect(hitsFor(guarded, auth, '/secret/')).to.equal(1)
+
+      const iu = require('../index')()
+      expect(() => iu(auth).iff(['/a(b)', '/A(B)'])).to.not.throw()
+      expect(hitsFor(iu(auth).iff(['/a(b)', '/A(B)']), auth, '/A(b)')).to.equal(1)
+      // find-my-way cannot hold both regex params on '/a/:b/': report it
+      // rather than leave '/a/b/' unguarded
+      expect(() => iu(auth).iff(['/a/:b(^\\d+$)/', '/a/:b(^[a-z]+$)'])).to.throw(/already declared/)
+    })
+
     it('should keep route param values in their original letter case', () => {
       expect(paramsFor([{ url: '/users/:id', updateParams: true }], '/USERS/AbC')).to.deep.equal({ id: 'AbC' })
     })
@@ -303,7 +348,13 @@ describe('middleware-if-unless', () => {
       const guarded = require('../index')()(auth).iff(['/'])
 
       expect(hitsFor(guarded, auth, '/')).to.equal(1)
+      expect(hitsFor(guarded, auth, '//')).to.equal(1)
       expect(hitsFor(guarded, auth, '/x')).to.equal(0)
+
+      // '//' is '/' for Express 5 but reaches a '/*' route on Express 4 and restana
+      const open = counter()
+      expect(hitsFor(require('../index')()(open).unless(['/']), open, '//')).to.equal(1)
+      expect(hitsFor(require('../index')()(open).unless(['/']), open, '/')).to.equal(0)
     })
 
     it('should allow opting back into strict matching via router options', () => {
@@ -317,6 +368,16 @@ describe('middleware-if-unless', () => {
       expect(hitsFor(guarded, auth, '/SECRET')).to.equal(0)
       expect(hitsFor(guarded, auth, '/secret/')).to.equal(0)
       expect(hitsFor(guarded, auth, '/secret', 'HEAD')).to.equal(1)
+    })
+
+    it('should support find-my-way ignoreDuplicateSlashes', () => {
+      const auth = counter()
+      const iu = require('../index')({ ignoreDuplicateSlashes: true })
+      let root
+      expect(() => { root = iu(auth).iff(['/']) }).to.not.throw()
+      expect(() => iu(auth).iff(['/:x?'])).to.not.throw()
+      expect(hitsFor(root, auth, '/')).to.equal(1)
+      expect(hitsFor(root, auth, '//')).to.equal(1)
     })
 
     it('should keep the defaults when router options are explicitly undefined', () => {
@@ -353,37 +414,130 @@ describe('middleware-if-unless', () => {
       expect(hitsFor(guarded, auth, '/SECRET/', 'HEAD')).to.equal(1)
     })
 
-    describe('requests the guard cannot match reliably run the middleware', () => {
-      const ambiguous = [
-        ['a param longer than maxParamLength', '/users/' + 'a'.repeat(101) + '/secret'],
-        ['malformed percent-encoding', '/users/%zz/secret'],
-        ['an absolute-form request target', 'ftp://h/users/1/secret'],
-        ['an http absolute-form request target', 'http://h/users/1/secret'],
-        ['an asterisk-form request target', '*'],
-        ['a raw "#"', '/users/1#/secret'],
-        ['a percent-encoded unreserved character', '/users/1/%73ecret'],
-        ['a dotted capital I (U+0130) encoded', '/users/%C4%B0/secret'],
-        ['a dotted capital I (U+0130) encoded in lowercase hex', '/users/%c4%b0/secret'],
-        ['a dotted capital I (U+0130) as a raw character', '/users/İ/secret']
-      ]
-
-      for (const [label, url] of ambiguous) {
-        it(`iff() and unless() with ${label}`, () => {
-          const auth = counter()
-          const iu = require('../index')()
-          const endpoints = ['/users/:id/secret']
-
-          expect(hitsFor(iu(auth).iff(endpoints), auth, url)).to.equal(1)
-          expect(hitsFor(iu(auth).unless(endpoints), auth, url)).to.equal(1)
-        })
-      }
-
-      it('should run unless() middleware for percent-encoded static segments', () => {
+    // Hosts route on the raw path (no percent-decoding, '#' kept by restana),
+    // find-my-way decodes first: a request is read both ways. iff() runs if
+    // either reading matches, unless() skips only if both readings match.
+    describe('requests read differently by the guard and the host', () => {
+      const runs = (kind, endpoints, url, opts) => {
         const auth = counter()
-        const guarded = require('../index')()(auth).unless(['/public'])
+        return hitsFor(require('../index')(opts)(auth)[kind](endpoints), auth, url)
+      }
+      const secret = ['/users/:id/secret']
 
-        expect(hitsFor(guarded, auth, '/%70ublic')).to.equal(1)
-        expect(hitsFor(guarded, auth, '/public#x')).to.equal(1)
+      it('should run the middleware for both iff() and unless() when the route cannot be read', () => {
+        for (const url of [
+          '/users/' + 'a'.repeat(8193) + '/secret', // longer than maxParamLength
+          'ftp://h/users/1/secret', // absolute-form
+          'http://h/users/1/secret',
+          '*', // asterisk-form
+          // Express parses targets holding '#', whitespace, NBSP or BOM with
+          // url.parse(), which turns '\\' into '/' and drops '//user@host'
+          '/users\\1\\secret#x',
+          '//x@y/users/1/secret#',
+          '/users/1/secret?#',
+          '/users/1/secret\t',
+          '/users/1/secret\u00a0',
+          '/users/1/secret\ufeff'
+        ]) {
+          expect(runs('iff', secret, url), url).to.equal(1)
+          expect(runs('unless', secret, url), url).to.equal(1)
+        }
+        const short = { maxParamLength: 100 }
+        expect(runs('iff', secret, '/users/' + 'a'.repeat(101) + '/secret', short)).to.equal(1)
+        expect(runs('unless', secret, '/users/' + 'a'.repeat(101) + '/secret', short)).to.equal(1)
+      })
+
+      it('should run iff() guards when the raw path matches a listed route', () => {
+        for (const url of [
+          '/users/%zz/secret', // malformed percent-encoding
+          '/users/1#/secret', // restana keeps '#' in the path
+          '/users/%C4%B0/secret', // U+0130 breaks find-my-way's lowercasing
+          '/users/%c4%b0/secret',
+          '/users/İ/secret'
+        ]) {
+          expect(runs('iff', secret, url), url).to.equal(1)
+          expect(runs('unless', secret, url), url).to.equal(1)
+        }
+        for (const url of ['/files/a%0Ab.pdf', '/files/a%0Db.pdf', '/files/a%E2%80%A8b.pdf', '/files/a%E2%80%A9b.pdf']) {
+          expect(runs('iff', ['/files/:name.pdf'], url), url).to.equal(1)
+          expect(runs('unless', ['/files/:name.pdf'], url), url).to.equal(1)
+        }
+      })
+
+      it('should run unless() middleware when only the decoded path matches', () => {
+        expect(runs('unless', ['/public'], '/%70ublic')).to.equal(1)
+        expect(runs('unless', ['/public'], '/public#x')).to.equal(1)
+        expect(runs('unless', ['/tasks'], '/tas%E2%84%AAs')).to.equal(1) // Kelvin sign
+        expect(runs('unless', ['/tasks'], '/tasKs')).to.equal(1)
+        expect(runs('unless', ['/users/1/secret'], '/users/1/%73ecret')).to.equal(1)
+      })
+
+      it('should run the middleware for empty params, which hosts read differently', () => {
+        expect(runs('unless', ['/users/:id'], '/users/')).to.equal(1)
+        expect(runs('unless', ['/users/:id'], '/USERS/')).to.equal(1)
+        expect(runs('unless', ['/a/:b?'], '/a//')).to.equal(1)
+        expect(runs('iff', ['/users/:id'], '/users/')).to.equal(1)
+        // restana reads '-2' as a single param of '/r/:from-:to'
+        expect(runs('iff', ['/r/:from-:to'], '/r/-2')).to.equal(1)
+        expect(runs('iff', ['/r/:from-:to'], '/R/1-/')).to.equal(1)
+        // Express 5 routes '/docs/' elsewhere ('/docs/*splat' needs a character)
+        expect(runs('unless', ['/docs/*'], '/docs/')).to.equal(1)
+        expect(runs('iff', ['/docs/*'], '/docs/')).to.equal(1)
+        expect(runs('unless', ['/:page'], '/')).to.equal(1)
+      })
+
+      it('should not fail closed on long percent-encoded param values', () => {
+        for (const url of ['/blog/' + '%D0%BF'.repeat(17), '/blog/' + '%E5%85%B3'.repeat(12), '/blog/' + 'a%20'.repeat(26)]) {
+          expect(runs('unless', ['/blog/:slug'], url), url).to.equal(0)
+        }
+        expect(runs('iff', ['/:tenant/admin'], '/' + '%D0%BF'.repeat(17))).to.equal(0)
+      })
+
+      it('should match endpoints with characters that travel percent-encoded', () => {
+        const endpoints = ['/über-uns', '/关于/:id', '/my page']
+        for (const url of ['/%C3%BCber-uns', '/%c3%bcber-uns/', '/%E5%85%B3%E4%BA%8E/1', '/my%20page']) {
+          expect(runs('unless', endpoints, url), url).to.equal(0)
+          expect(runs('iff', endpoints, url), url).to.equal(1)
+        }
+        expect(runs('unless', endpoints, '/%C3%BCber-uns2')).to.equal(1)
+
+        // written percent-encoded, as Express routes must be
+        const encoded = ['/%C3%BCber-uns', '/a%2Fb']
+        expect(runs('unless', encoded, '/%C3%BCber-uns')).to.equal(0)
+        expect(runs('unless', encoded, '/%c3%bcber-uns/')).to.equal(0)
+        expect(runs('unless', encoded, '/a/b')).to.equal(1)
+        // find-my-way keeps reserved characters such as '%2F' encoded: an
+        // endpoint holding one is guarded (iff) but never exempted (unless)
+        expect(runs('iff', encoded, '/a%2Fb')).to.equal(1)
+        expect(runs('unless', encoded, '/a%2Fb')).to.equal(1)
+
+        // printable ASCII also travels raw, and hosts route '/~joe/x'
+        // elsewhere: such endpoints match only as written, so they are
+        // guarded (iff) but, as before, never exempted (unless)
+        const ascii = ['/%7Ejoe/*', '/a%7Bb%7D', '/v1%2E0/status']
+        for (const url of ['/~joe/x', '/a{b}', '/v1.0/status', '/%7Ejoe/x', '/v1%2E0/status']) {
+          expect(runs('unless', ascii, url), url).to.equal(1)
+        }
+        for (const url of ['/%7Ejoe/x', '/%7ejoe/x', '/a%7Bb%7D', '/v1%2E0/status']) {
+          expect(runs('iff', ascii, url), url).to.equal(1)
+        }
+        for (const url of ['/~joe/x', '/a{b}', '/v1.0/status']) {
+          expect(runs('iff', ascii, url), url).to.equal(0)
+        }
+        expect(runs('iff', encoded, '/%C3%BCber-uns')).to.equal(1)
+      })
+
+      it('should not run the middleware for unrelated requests', () => {
+        for (const url of [
+          '/blog/%C4%B0stanbul',
+          '/assets/My%20File%5F1.png',
+          '/blog/%zz',
+          '/blog/tas%E2%84%AAs'
+        ]) {
+          expect(runs('iff', ['/admin/*'], url), url).to.equal(0)
+        }
+        expect(runs('unless', ['/internal/*'], '/internal/%31')).to.equal(0)
+        expect(runs('iff', ['/public/*'], '/private/%31')).to.equal(0)
       })
 
       it('should not treat ordinary encoded values or query strings as ambiguous', () => {
@@ -393,16 +547,98 @@ describe('middleware-if-unless', () => {
         expect(hitsFor(guarded, auth, '/files/my%20doc')).to.equal(0)
         expect(hitsFor(guarded, auth, '/files/caf%C3%A9')).to.equal(0)
         expect(hitsFor(guarded, auth, '/files/a%2Fb')).to.equal(0)
+        expect(hitsFor(guarded, auth, '/files/b%6Fb')).to.equal(0)
         expect(hitsFor(guarded, auth, '/search?q=%C4%B0stanbul')).to.equal(0)
         expect(hitsFor(guarded, auth, '/search?q=%70')).to.equal(0)
       })
 
-      it('should not treat U+0130 as ambiguous when matching is case-sensitive', () => {
-        const auth = counter()
-        const guarded = require('../index')({ caseSensitive: true })(auth).unless(['/users/:id'])
-
-        expect(hitsFor(guarded, auth, '/users/%C4%B0')).to.equal(0)
+      it('should set decoded req.params', () => {
+        expect(paramsFor([{ url: '/users/:id/secret', updateParams: true }], '/users/b%6Fb/secret')).to.deep.equal({ id: 'bob' })
       })
+
+      it('should not treat U+0130 as ambiguous when matching is case-sensitive', () => {
+        expect(runs('unless', ['/users/:id'], '/users/%C4%B0', { caseSensitive: true })).to.equal(0)
+      })
+    })
+
+    // End to end on real hosts: raw request targets (supertest would normalize them)
+    const hostSuite = (name, createApp) => describe(`${name} host`, () => {
+      const net = require('net')
+      const servers = {}
+      const send = (kind, target) => new Promise((resolve, reject) => {
+        const socket = net.connect(servers[kind].port, '127.0.0.1', () => {
+          socket.write(`GET ${target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`)
+        })
+        let data = ''
+        socket.on('data', (chunk) => { data += chunk })
+        socket.on('error', reject)
+        socket.on('end', () => resolve(data.split('\r\n\r\n').slice(1).join('').trim()))
+      })
+
+      before(async () => {
+        const iu = require('../index')()
+        const deny = () => iu((req, res) => {
+          res.statusCode = 401
+          res.end('DENIED')
+        })
+        servers.iff = await createApp(
+          deny().iff(['/', '/secret', '/users/:id/secret', '/files/:name.pdf', '/admin/*']),
+          ['/', '/secret', '/users/:id/secret', '/files/:name.pdf', '/admin/*', '/:page']
+        )
+        servers.unless = await createApp(
+          deny().unless(['/public', '/tasks', '/docs/*', '/über-uns', '/blog/:slug']),
+          ['/public', '/tasks', '/docs/*', '/%C3%BCber-uns', '/blog/:slug', '/:page']
+        )
+      })
+
+      after(async () => {
+        for (const server of Object.values(servers)) await server.close()
+      })
+
+      it('should run iff() guards for every target routed to a guarded handler', async () => {
+        for (const target of [
+          '/', '//', '/secret', '/SECRET', '/secret/', '/users/1/SECRET/', '/users/%zz/secret', '/users/1#/secret',
+          '/users/%C4%B0/secret', '/files/report.PDF', '/files/a%0Ab.pdf', '/users/' + 'a'.repeat(101) + '/secret',
+          '/admin/x', '/ADMIN/x', '/admin\\users#', '/users\\1\\secret#x', '//x@y/secret#'
+        ]) {
+          expect(await send('iff', target), target).to.equal('DENIED')
+        }
+        expect(await send('iff', '/%C4%B0stanbul')).to.equal('/:page')
+        expect(await send('iff', '/My%20File%5F1')).to.equal('/:page')
+      })
+
+      it('should only skip unless() middleware for the listed routes', async () => {
+        for (const target of ['/%70ublic', '/public#x', '/tas%E2%84%AAs', '/private', '/docs/']) {
+          expect(await send('unless', target), target).to.equal('DENIED')
+        }
+        for (const [target, route] of [
+          ['/public', '/public'], ['/PUBLIC/', '/public'], ['/public?q=%C4%B0stanbul', '/public'], ['/tasks', '/tasks'],
+          ['/docs/x', '/docs/*'], ['/%C3%BCber-uns', '/%C3%BCber-uns'], ['/blog/' + '%D0%BF'.repeat(17), '/blog/:slug']
+        ]) {
+          expect(await send('unless', target), target).to.equal(route)
+        }
+      })
+    })
+
+    hostSuite('restana', async (guard, routes) => {
+      const app = require('restana')()
+      app.use(guard)
+      for (const route of routes) {
+        app.get(route, (req, res) => res.send(route))
+      }
+      const server = await app.start(0, '127.0.0.1')
+      return { port: server.address().port, close: () => app.close() }
+    })
+
+    hostSuite('express', async (guard, routes) => {
+      const app = require('express')()
+      app.use(guard)
+      for (const route of routes) {
+        app.get(route.replace(/\*$/, '*splat'), (req, res) => res.send(route))
+      }
+      const server = require('http').createServer(app)
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+      return { port: server.address().port, close: () => new Promise((resolve) => server.close(resolve)) }
     })
   })
 
