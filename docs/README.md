@@ -448,7 +448,7 @@ This assumes the middleware is restrictive (authentication, authorization, rate 
 
 Express, connect and restana strip the mount prefix from `req.url`: a guard mounted with `app.use('/api', guard)`, or inside a router mounted at `/api`, sees `GET /api/secret` as `/secret`.
 
-- `iff` endpoints may be written **relative to the mount point** (`/secret`) or as **full paths** (`/api/secret`): the middleware runs if `req.url`, `req.baseUrl + req.url` (Express) or `req.originalUrl` matches an endpoint. Full paths are only matched against endpoints that start with a static segment: `/:section/:id` or `/*` are read relative to the mount point only, so that they do not match unrelated full paths such as `/api/users`.
+- `iff` endpoints may be written **relative to the mount point** (`/secret`) or as **full paths** (`/api/secret`): the middleware runs if `req.url`, `req.baseUrl + req.url` (Express) or `req.originalUrl` matches an endpoint. Every endpoint is compared with both readings, because nothing tells `/:tenant/secret` written as a full path apart from one written relative to the mount point. An endpoint that starts with a param or wildcard can therefore also match the full path of another route: inside a router mounted at `/api`, `iff(['/:section/:id'])` also runs for `GET /api/users`.
 - `unless` endpoints are read **relative to the mount point** only: inside a router mounted at `/api`, write `unless(['/login'])`, not `unless(['/api/login'])`. A full-path exclusion does not match there, so the middleware still runs (fail safe). Reading full paths for `unless` could exempt a different route from the middleware.
 
 ```js

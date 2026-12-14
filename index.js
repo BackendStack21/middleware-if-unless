@@ -247,24 +247,22 @@ function mountedReadings (req) {
   return readings
 }
 
-// '/api/secret' but not '/', '*', '/*' or '/:section/:id'
-const startsWithStaticSegment = ({ url }) =>
-  typeof url === 'string' && url.length > 1 && url[0] === '/' && !'/:*'.includes(url[1])
-
 // Whether the endpoints match the request, or FAIL_CLOSED. Requests the
 // host routers and find-my-way may read differently are read both ways:
 // iff() matches if any reading does, unless() only if every reading does.
 // iff() also reads the request's full path when it is mounted under a
-// prefix; unless() endpoints are read relative to the mount point only: a
-// full-path reading could exempt a different route from the middleware.
+// prefix, against every endpoint: '/:tenant/secret' may be written as a
+// full path or relative to the mount point, and only the first is unsafe
+// to miss. unless() endpoints are read relative to the mount point only:
+// a full-path reading could exempt a different route from the middleware.
 function matchEndpoints (entry, req, res, caseSensitive, isIff) {
   const matched = matchUrl(entry, req, res, caseSensitive, isIff)
-  if (!isIff || matched !== false || entry.mounted === null) return matched
+  if (!isIff || matched !== false) return matched
 
   for (const url of mountedReadings(req)) {
     const shadow = Object.create(req)
     shadow.url = url
-    const mounted = matchUrl(entry.mounted, shadow, res, caseSensitive, isIff)
+    const mounted = matchUrl(entry, shadow, res, caseSensitive, isIff)
     if (mounted === true && Object.hasOwn(shadow, 'params')) req.params = shadow.params
     if (mounted !== false) return mounted
   }
@@ -481,14 +479,6 @@ module.exports = function (routerOpts = {}, routerFactory = require('find-my-way
           // Reuses normalized endpoints from cache when possible
           const normalized = endpoints.map(normalizeEndpoint)
           entry = buildEntry(normalized)
-          // Full-path readings of a mounted request are only matched against
-          // endpoints that start with a static segment: one starting with a
-          // param or wildcard ('/:section/:id') is written relative to the
-          // mount point and would match unrelated full paths ('/api/users')
-          const prefixed = normalized.filter(startsWithStaticSegment)
-          entry.mounted = prefixed.length === normalized.length
-            ? entry
-            : prefixed.length > 0 ? buildEntry(prefixed) : null
           cache.set(cacheKey, entry)
         }
       }

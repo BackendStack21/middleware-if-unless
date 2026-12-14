@@ -646,24 +646,25 @@ describe('middleware-if-unless', () => {
         expect((await request(app).get('/api/public')).status).to.equal(200)
       })
 
-      it('should not match full paths against endpoints starting with a param or wildcard', async () => {
+      it('should run iff() guards for full-path endpoints starting with a param', async () => {
+        const app = express()
+        const router = express.Router({ mergeParams: true })
+        router.use(deny().iff(['/:tenant/secret']))
+        router.get('/secret', handler)
+        app.use('/:tenant', router)
+        expect((await request(app).get('/acme/secret')).status).to.equal(401)
+        expect((await request(app).get('/acme/public')).status).to.equal(404)
+      })
+
+      it('should run iff() guards for param-led endpoints matching the full path (fail closed)', async () => {
         const app = express()
         const router = express.Router()
-        router.use(deny().iff(['/:section/:id', '/admin']))
+        router.use(deny().iff(['/:section/:id']))
         router.get('/users', handler)
-        router.get('/users/:id', handler)
-        router.get('/admin', handler)
+        router.get('/other/path/deep', handler)
         app.use('/api', router)
-        expect((await request(app).get('/api/users')).status).to.equal(200)
-        expect((await request(app).get('/api/users/1')).status).to.equal(401)
-        expect((await request(app).get('/api/admin')).status).to.equal(401)
-
-        const paramOnly = express()
-        const paramRouter = express.Router()
-        paramRouter.use(deny().iff(['/:section/:id']))
-        paramRouter.get('/users', handler)
-        paramOnly.use('/api', paramRouter)
-        expect((await request(paramOnly).get('/api/users')).status).to.equal(200)
+        expect((await request(app).get('/api/users')).status).to.equal(401)
+        expect((await request(app).get('/api/other/path/deep')).status).to.equal(200)
       })
 
       it('should set req.params from full-path endpoints', () => {
