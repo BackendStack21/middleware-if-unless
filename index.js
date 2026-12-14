@@ -228,13 +228,49 @@ function lookupAs (router, req, res, url) {
   return router.lookup(shadow, res)
 }
 
+// SECURITY: host routers strip the mount prefix from req.url, so a guard
+// mounted with app.use('/api', guard) or inside a Router mounted at '/api'
+// sees GET /api/secret as '/secret'. Express keeps the prefix in req.baseUrl,
+// Express, connect and restana keep the request as received in
+// req.originalUrl. These are the request's full-path readings: an iff()
+// guard whose endpoints are written as full paths ('/api/secret') must
+// still run for them.
+function mountedReadings (req) {
+  const url = req.url
+  const readings = []
+  const baseUrl = req.baseUrl
+  if (typeof baseUrl === 'string' && baseUrl !== '') readings.push(baseUrl + url)
+  const originalUrl = req.originalUrl
+  if (typeof originalUrl === 'string' && originalUrl !== url && originalUrl !== readings[0]) {
+    readings.push(originalUrl)
+  }
+  return readings
+}
+
 // Whether the endpoints match the request, or FAIL_CLOSED. Requests the
 // host routers and find-my-way may read differently are read both ways:
 // iff() matches if any reading does, unless() only if every reading does.
-function matchEndpoints ({ router, foldsParamText }, req, res, caseSensitive, isIff) {
+// iff() also reads the request's full path when it is mounted under a
+// prefix; unless() endpoints are read relative to the mount point only: a
+// full-path reading could exempt a different route from the middleware.
+function matchEndpoints (entry, req, res, caseSensitive, isIff) {
+  const matched = matchUrl(entry, req, res, caseSensitive, isIff)
+  if (!isIff || matched !== false) return matched
+
+  for (const url of mountedReadings(req)) {
+    const shadow = Object.create(req)
+    shadow.url = url
+    const mounted = matchUrl(entry, shadow, res, caseSensitive, isIff)
+    if (mounted === true && Object.hasOwn(shadow, 'params')) req.params = shadow.params
+    if (mounted !== false) return mounted
+  }
+  return false
+}
+
+function matchUrl ({ router, foldsParamText }, req, res, caseSensitive, isIff) {
   const url = req.url
   // Absolute-form ('http://host/path') and asterisk-form ('*') targets
-  if (url.charCodeAt(0) !== 47 || PARSED_DIFFERENTLY.test(url)) return FAIL_CLOSED // 47 is '/'
+  if (typeof url !== 'string' || url.charCodeAt(0) !== 47 || PARSED_DIFFERENTLY.test(url)) return FAIL_CLOSED // 47 is '/'
 
   let decoded = router.lookup(req, res)
   if (decoded === FAIL_CLOSED) return FAIL_CLOSED
