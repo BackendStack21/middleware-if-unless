@@ -603,7 +603,9 @@ describe('middleware-if-unless', () => {
         inner.get('/', handler)
         outer.use('/v1', inner)
         app.use('/api', outer)
-        expect(await statuses(app, ['/api/v1/secret', '/api/v1', '/api/v1/'])).to.include(401).and.not.include(200)
+        for (const path of ['/api/v1/secret', '/api/v1', '/api/v1/']) {
+          expect((await request(app).get(path)).status, path).to.equal(401)
+        }
       })
 
       it('should run iff() guards on full paths mounted on connect-style hosts without req.baseUrl', async () => {
@@ -642,6 +644,26 @@ describe('middleware-if-unless', () => {
         router.get('/public', handler)
         app.use('/api', router)
         expect((await request(app).get('/api/public')).status).to.equal(200)
+      })
+
+      it('should not match full paths against endpoints starting with a param or wildcard', async () => {
+        const app = express()
+        const router = express.Router()
+        router.use(deny().iff(['/:section/:id', '/admin']))
+        router.get('/users', handler)
+        router.get('/users/:id', handler)
+        router.get('/admin', handler)
+        app.use('/api', router)
+        expect((await request(app).get('/api/users')).status).to.equal(200)
+        expect((await request(app).get('/api/users/1')).status).to.equal(401)
+        expect((await request(app).get('/api/admin')).status).to.equal(401)
+
+        const paramOnly = express()
+        const paramRouter = express.Router()
+        paramRouter.use(deny().iff(['/:section/:id']))
+        paramRouter.get('/users', handler)
+        paramOnly.use('/api', paramRouter)
+        expect((await request(paramOnly).get('/api/users')).status).to.equal(200)
       })
 
       it('should set req.params from full-path endpoints', () => {

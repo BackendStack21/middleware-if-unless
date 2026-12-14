@@ -247,6 +247,10 @@ function mountedReadings (req) {
   return readings
 }
 
+// '/api/secret' but not '/', '*', '/*' or '/:section/:id'
+const startsWithStaticSegment = ({ url }) =>
+  typeof url === 'string' && url.length > 1 && url[0] === '/' && !'/:*'.includes(url[1])
+
 // Whether the endpoints match the request, or FAIL_CLOSED. Requests the
 // host routers and find-my-way may read differently are read both ways:
 // iff() matches if any reading does, unless() only if every reading does.
@@ -255,12 +259,12 @@ function mountedReadings (req) {
 // full-path reading could exempt a different route from the middleware.
 function matchEndpoints (entry, req, res, caseSensitive, isIff) {
   const matched = matchUrl(entry, req, res, caseSensitive, isIff)
-  if (!isIff || matched !== false) return matched
+  if (!isIff || matched !== false || entry.mounted === null) return matched
 
   for (const url of mountedReadings(req)) {
     const shadow = Object.create(req)
     shadow.url = url
-    const mounted = matchUrl(entry, shadow, res, caseSensitive, isIff)
+    const mounted = matchUrl(entry.mounted, shadow, res, caseSensitive, isIff)
     if (mounted === true && Object.hasOwn(shadow, 'params')) req.params = shadow.params
     if (mounted !== false) return mounted
   }
@@ -338,6 +342,114 @@ module.exports = function (routerOpts = {}, routerFactory = require('find-my-way
   // Trailing slashes are tolerated through twin routes unless explicitly disabled
   const slashTwins = routerOpts.ignoreTrailingSlash !== false
 
+  // Builds the router matching the normalized endpoints
+  function buildEntry (normalized) {
+    const router = routerFactory({
+      ...routerOpts,
+      caseSensitive,
+      ignoreTrailingSlash: false,
+      maxParamLength: routerOpts.maxParamLength ?? DEFAULT_MAX_PARAM_LENGTH,
+      defaultRoute: defaultHandler,
+      onBadUrl: badUrlHandler,
+      onMaxParamLength: failClosedHandler
+    })
+    let foldsParamText = false
+
+    // Expand every endpoint into the (method, path) routes it covers and
+    // merge equivalent ones (e.g. '/foo', '/foo/', '/FOO'): registering
+    // them twice would throw, and params are set if any of them asks
+    const routes = new Map()
+    const addRoute = (method, url, version, updateParams, written) => {
+      const { path, key, paramText } = parseRoute(url, caseSensitive)
+      foldsParamText = foldsParamText || (paramText && !caseSensitive)
+      const id = `${method} ${version || ''} ${key}`
+      const route = routes.get(id)
+      const ambiguous = !written && url === ROOT_TWIN
+      if (!route) {
+        routes.set(id, { method, path, version, updateParams, written, ambiguous })
+        return
+      }
+      route.ambiguous = route.ambiguous && ambiguous
+      // Param names come from the endpoint asking for params, then
+      // from the path as written rather than a generated variant
+      if (updateParams ? !route.updateParams : (!route.updateParams && written && !route.written)) {
+        route.path = path
+        route.written = written
+      }
+      route.updateParams = route.updateParams || updateParams
+    }
+
+    for (const { methods, url, version, updateParams } of normalized) {
+      // SECURITY: host routers answer HEAD with the GET handler, so a
+      // GET route must also match HEAD or the guard is skipped for it
+      const methodSet = new Set([].concat(methods))
+      if (methodSet.has('GET')) methodSet.add('HEAD')
+
+      const paths = typeof url === 'string' ? expandOptionalParam(url) : null
+      for (const method of methodSet) {
+        if (paths === null) { // left for the router to reject
+          routes.set(Symbol('invalid'), { method, path: url, version, updateParams, written: true })
+          continue
+        }
+        for (const path of paths) {
+          // The path as written, as clients send it percent-encoded,
+          // and with its percent-encoded text decoded
+          const { encoded, decoded } = parseRoute(path, caseSensitive)
+          const variants = [path, encoded, decoded].filter((variant) => variant !== null)
+          variants.forEach((variant, index) => {
+            addRoute(method, variant, version, updateParams, index === 0)
+            const twin = slashTwins ? trailingSlashTwin(variant) : null
+            // find-my-way reads '//' as '/' with ignoreDuplicateSlashes
+            if (twin === ROOT_TWIN && routerOpts.ignoreDuplicateSlashes) return
+            if (twin !== null) addRoute(method, twin, version, updateParams, false)
+          })
+        }
+      }
+    }
+
+    // Register routes sharing path, version and handler in one call
+    const registrations = new Map()
+    for (const { method, path, version, updateParams, written, ambiguous } of routes.values()) {
+      const id = JSON.stringify([path, version, updateParams, written, ambiguous])
+      const registration = registrations.get(id)
+      if (registration) {
+        registration.methods.push(method)
+      } else {
+        registrations.set(id, { methods: [method], path, version, updateParams, written, ambiguous })
+      }
+    }
+
+    const register = ({ methods, path, version, updateParams, ambiguous }) => {
+      // PERF: Use pre-created handler functions instead of closures
+      // Reduces memory allocations and improves cache locality
+      const handler = ambiguous ? failClosedHandler : updateParams ? updateParamsHandler : noParamsHandler
+
+      if (version) {
+        router.on(methods, path, { constraints: { version } }, handler)
+      } else {
+        router.on(methods, path, handler)
+      }
+    }
+    // Paths as written first: their errors are reported as before
+    for (const registration of registrations.values()) {
+      if (registration.written) register(registration)
+    }
+    // A generated variant that a router ignoring trailing slashes
+    // rejects as already declared is one it treats as a registered
+    // route. With strict trailing slashes (find-my-way as configured
+    // here) such a conflict is real, e.g. two regex params on '/a/:b/'
+    for (const registration of registrations.values()) {
+      if (registration.written) continue
+      try {
+        register(registration)
+      } catch (err) {
+        if (!/already declared/.test(err && err.message) || router.ignoreTrailingSlash === false) throw err
+      }
+    }
+
+    return { router, foldsParamText }
+  }
+
   function exec (options, isIff = true) {
     const middleware = this
     let entry = null
@@ -365,114 +477,18 @@ module.exports = function (routerOpts = {}, routerFactory = require('find-my-way
         entry = cache.get(cacheKey)
 
         if (!entry) {
-          const router = routerFactory({
-            ...routerOpts,
-            caseSensitive,
-            ignoreTrailingSlash: false,
-            maxParamLength: routerOpts.maxParamLength ?? DEFAULT_MAX_PARAM_LENGTH,
-            defaultRoute: defaultHandler,
-            onBadUrl: badUrlHandler,
-            onMaxParamLength: failClosedHandler
-          })
-          let foldsParamText = false
-
           // PERF: Normalize and register routes with optimized normalization
           // Reuses normalized endpoints from cache when possible
           const normalized = endpoints.map(normalizeEndpoint)
-
-          // Expand every endpoint into the (method, path) routes it covers and
-          // merge equivalent ones (e.g. '/foo', '/foo/', '/FOO'): registering
-          // them twice would throw, and params are set if any of them asks
-          const routes = new Map()
-          const addRoute = (method, url, version, updateParams, written) => {
-            const { path, key, paramText } = parseRoute(url, caseSensitive)
-            foldsParamText = foldsParamText || (paramText && !caseSensitive)
-            const id = `${method} ${version || ''} ${key}`
-            const route = routes.get(id)
-            const ambiguous = !written && url === ROOT_TWIN
-            if (!route) {
-              routes.set(id, { method, path, version, updateParams, written, ambiguous })
-              return
-            }
-            route.ambiguous = route.ambiguous && ambiguous
-            // Param names come from the endpoint asking for params, then
-            // from the path as written rather than a generated variant
-            if (updateParams ? !route.updateParams : (!route.updateParams && written && !route.written)) {
-              route.path = path
-              route.written = written
-            }
-            route.updateParams = route.updateParams || updateParams
-          }
-
-          for (const { methods, url, version, updateParams } of normalized) {
-            // SECURITY: host routers answer HEAD with the GET handler, so a
-            // GET route must also match HEAD or the guard is skipped for it
-            const methodSet = new Set([].concat(methods))
-            if (methodSet.has('GET')) methodSet.add('HEAD')
-
-            const paths = typeof url === 'string' ? expandOptionalParam(url) : null
-            for (const method of methodSet) {
-              if (paths === null) { // left for the router to reject
-                routes.set(Symbol('invalid'), { method, path: url, version, updateParams, written: true })
-                continue
-              }
-              for (const path of paths) {
-                // The path as written, as clients send it percent-encoded,
-                // and with its percent-encoded text decoded
-                const { encoded, decoded } = parseRoute(path, caseSensitive)
-                const variants = [path, encoded, decoded].filter((variant) => variant !== null)
-                variants.forEach((variant, index) => {
-                  addRoute(method, variant, version, updateParams, index === 0)
-                  const twin = slashTwins ? trailingSlashTwin(variant) : null
-                  // find-my-way reads '//' as '/' with ignoreDuplicateSlashes
-                  if (twin === ROOT_TWIN && routerOpts.ignoreDuplicateSlashes) return
-                  if (twin !== null) addRoute(method, twin, version, updateParams, false)
-                })
-              }
-            }
-          }
-
-          // Register routes sharing path, version and handler in one call
-          const registrations = new Map()
-          for (const { method, path, version, updateParams, written, ambiguous } of routes.values()) {
-            const id = JSON.stringify([path, version, updateParams, written, ambiguous])
-            const registration = registrations.get(id)
-            if (registration) {
-              registration.methods.push(method)
-            } else {
-              registrations.set(id, { methods: [method], path, version, updateParams, written, ambiguous })
-            }
-          }
-
-          const register = ({ methods, path, version, updateParams, ambiguous }) => {
-            // PERF: Use pre-created handler functions instead of closures
-            // Reduces memory allocations and improves cache locality
-            const handler = ambiguous ? failClosedHandler : updateParams ? updateParamsHandler : noParamsHandler
-
-            if (version) {
-              router.on(methods, path, { constraints: { version } }, handler)
-            } else {
-              router.on(methods, path, handler)
-            }
-          }
-          // Paths as written first: their errors are reported as before
-          for (const registration of registrations.values()) {
-            if (registration.written) register(registration)
-          }
-          // A generated variant that a router ignoring trailing slashes
-          // rejects as already declared is one it treats as a registered
-          // route. With strict trailing slashes (find-my-way as configured
-          // here) such a conflict is real, e.g. two regex params on '/a/:b/'
-          for (const registration of registrations.values()) {
-            if (registration.written) continue
-            try {
-              register(registration)
-            } catch (err) {
-              if (!/already declared/.test(err && err.message) || router.ignoreTrailingSlash === false) throw err
-            }
-          }
-
-          entry = { router, foldsParamText }
+          entry = buildEntry(normalized)
+          // Full-path readings of a mounted request are only matched against
+          // endpoints that start with a static segment: one starting with a
+          // param or wildcard ('/:section/:id') is written relative to the
+          // mount point and would match unrelated full paths ('/api/users')
+          const prefixed = normalized.filter(startsWithStaticSegment)
+          entry.mounted = prefixed.length === normalized.length
+            ? entry
+            : prefixed.length > 0 ? buildEntry(prefixed) : null
           cache.set(cacheKey, entry)
         }
       }
