@@ -444,6 +444,23 @@ For example, `unless(['/public'])` runs the middleware for `/%70ublic`. Requests
 
 This assumes the middleware is restrictive (authentication, authorization, rate limiting). For a permissive middleware such as CORS headers, such requests near a listed route also get the middleware.
 
+#### Guards mounted under a prefix
+
+Express, connect and restana strip the mount prefix from `req.url`: a guard mounted with `app.use('/api', guard)`, or inside a router mounted at `/api`, sees `GET /api/secret` as `/secret`.
+
+- `iff` endpoints may be written **relative to the mount point** (`/secret`) or as **full paths** (`/api/secret`): the middleware runs if `req.url`, `req.baseUrl + req.url` (Express) or `req.originalUrl` matches an endpoint. Every endpoint is compared with both readings, because nothing tells `/:tenant/secret` written as a full path apart from one written relative to the mount point. An endpoint that starts with a param or wildcard can therefore also match the full path of another route: inside a router mounted at `/api`, `iff(['/:section/:id'])` also runs for `GET /api/users`.
+- `unless` endpoints are read **relative to the mount point** only: inside a router mounted at `/api`, write `unless(['/login'])`, not `unless(['/api/login'])`. A full-path exclusion does not match there, so the middleware still runs (fail safe). Reading full paths for `unless` could exempt a different route from the middleware.
+
+```js
+const router = express.Router();
+router.use(auth.iff([{ url: '/api/secret', methods: ['GET', 'POST'] }])); // or '/secret'
+router.use(auth.unless(['/login'])); // relative to '/api'
+router.get('/secret', handler);
+app.use('/api', router);
+```
+
+Because `req.originalUrl` is the request as received, an `iff` guard placed after middleware that rewrites `req.url` also runs for the original path.
+
 **Caveats:**
 
 - String endpoints only match `GET` (and `HEAD`). When the middleware enforces access control, list every method explicitly.

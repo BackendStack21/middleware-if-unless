@@ -561,6 +561,127 @@ describe('middleware-if-unless', () => {
       })
     })
 
+    describe('guards mounted under a prefix', () => {
+      const express = require('express')
+      const deny = () => require('../index')()((req, res) => res.status(401).end('DENIED'))
+      const handler = (req, res) => res.end('SECRET')
+      const full = [{ url: '/api/secret', methods: ['GET', 'POST'] }]
+      const relative = [{ url: '/secret', methods: ['GET', 'POST'] }]
+      const statuses = async (app, paths = ['/api/secret', '/api/SECRET', '/api/secret/', '/api/secret?x=1']) => {
+        const out = []
+        for (const path of paths) {
+          out.push((await request(app).get(path)).status, (await request(app).post(path)).status)
+        }
+        return [...new Set(out)]
+      }
+      const routerApp = (guard) => {
+        const app = express()
+        const router = express.Router()
+        router.use(guard)
+        router.all('/secret', handler)
+        app.use('/api', router)
+        return app
+      }
+
+      it('should run iff() guards with full-path endpoints inside a mounted Router', async () => {
+        expect(await statuses(routerApp(deny().iff(full)))).to.deep.equal([401])
+      })
+
+      it('should run iff() guards with full-path endpoints mounted with app.use(prefix, guard)', async () => {
+        const app = express()
+        app.use('/api', deny().iff(full))
+        app.all('/api/secret', handler)
+        expect(await statuses(app)).to.deep.equal([401])
+      })
+
+      it('should run iff() guards in nested Routers and at the mount root', async () => {
+        const app = express()
+        const outer = express.Router()
+        const inner = express.Router()
+        inner.use(deny().iff(['/api/v1/secret', '/api/v1']))
+        inner.get('/secret', handler)
+        inner.get('/', handler)
+        outer.use('/v1', inner)
+        app.use('/api', outer)
+        for (const path of ['/api/v1/secret', '/api/v1', '/api/v1/']) {
+          expect((await request(app).get(path)).status, path).to.equal(401)
+        }
+      })
+
+      it('should run iff() guards on full paths mounted on connect-style hosts without req.baseUrl', async () => {
+        // restana strips the prefix (and sets only req.originalUrl) in nested routers
+        const app = require('restana')()
+        const router = app.newRouter()
+        router.use(require('../index')()((req, res) => {
+          res.statusCode = 401
+          res.end('DENIED')
+        }).iff(['/api/secret']))
+        router.get('/secret', handler)
+        app.use('/api', router)
+        const server = await app.start(0, '127.0.0.1')
+        try {
+          for (const path of ['/api/secret', '/api/SECRET', '/api/secret/']) {
+            expect((await request(server).get(path)).status, path).to.equal(401)
+          }
+        } finally {
+          await app.close()
+        }
+      })
+
+      it('should keep relative endpoints working inside a mounted Router', async () => {
+        expect(await statuses(routerApp(deny().iff(relative)))).to.deep.equal([401])
+        expect(await statuses(routerApp(deny().unless(relative)))).to.deep.equal([200])
+      })
+
+      it('should read unless() endpoints relative to the mount point only', async () => {
+        expect(await statuses(routerApp(deny().unless(full)))).to.deep.equal([401])
+      })
+
+      it('should not run iff() guards for other routes under the mount', async () => {
+        const app = routerApp(deny().iff(full))
+        const router = express.Router()
+        router.use(deny().iff(full))
+        router.get('/public', handler)
+        app.use('/api', router)
+        expect((await request(app).get('/api/public')).status).to.equal(200)
+      })
+
+      it('should run iff() guards for full-path endpoints starting with a param', async () => {
+        const app = express()
+        const router = express.Router({ mergeParams: true })
+        router.use(deny().iff(['/:tenant/secret']))
+        router.get('/secret', handler)
+        app.use('/:tenant', router)
+        expect((await request(app).get('/acme/secret')).status).to.equal(401)
+        expect((await request(app).get('/acme/public')).status).to.equal(404)
+      })
+
+      it('should run iff() guards for param-led endpoints matching the full path (fail closed)', async () => {
+        const app = express()
+        const router = express.Router()
+        router.use(deny().iff(['/:section/:id']))
+        router.get('/users', handler)
+        router.get('/other/path/deep', handler)
+        app.use('/api', router)
+        expect((await request(app).get('/api/users')).status).to.equal(401)
+        expect((await request(app).get('/api/other/path/deep')).status).to.equal(200)
+      })
+
+      it('should set req.params from full-path endpoints', () => {
+        const request = { method: 'GET', headers: {}, url: '/users/AbC', baseUrl: '/api', originalUrl: '/api/users/AbC' }
+        require('../index')()((req, res, next) => next()).iff([{ url: '/api/users/:id', updateParams: true }])(request, {}, () => {})
+        expect(request.params).to.deep.equal({ id: 'AbC' })
+      })
+
+      it('should fail closed on unreadable full-path readings', () => {
+        const auth = counter()
+        const guarded = require('../index')()(auth).iff(['/api/secret'])
+        auth.hits = 0
+        guarded({ method: 'GET', headers: {}, url: '/x', originalUrl: 'http://host/api/x' }, {}, () => {})
+        expect(auth.hits).to.equal(1)
+      })
+    })
+
     // End to end on real hosts: raw request targets (supertest would normalize them)
     const hostSuite = (name, createApp) => describe(`${name} host`, () => {
       const net = require('net')

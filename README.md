@@ -71,6 +71,8 @@ Endpoints are matched the way Express (4 and 5) and restana route requests:
 
 Paths with `%` or non-ASCII characters are read both raw (as web frameworks route them) and decoded (as find-my-way does): `iff` runs if either reading matches, `unless` skips only if both do. The middleware always runs for requests that frameworks may route differently: targets with `#`, whitespace, NBSP or BOM, absolute-form or `*` targets, empty params (`/users/` for `/users/:id`, `/docs/` for `/docs/*`) and params longer than `maxParamLength` (default 8192).
 
+Under a mount prefix (`app.use('/api', guard)`, or a guard inside a mounted Router), `iff` endpoints may be written relative to the mount point (`/secret`) or as full paths (`/api/secret`), and the middleware runs if either reading matches; `unless` endpoints are read relative to the mount point only.
+
 String endpoints only match `GET` (and `HEAD`): list every method explicitly when the middleware enforces access control. If your host router is case-sensitive or strict about trailing slashes, mirror it:
 ```js
 const iu = require('middleware-if-unless')({ caseSensitive: true, ignoreTrailingSlash: false })

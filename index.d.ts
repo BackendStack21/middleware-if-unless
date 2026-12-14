@@ -4,7 +4,11 @@
 export interface RouteEndpoint {
   /** HTTP methods to match. Defaults to ["GET"] if not specified. GET also matches HEAD. */
   methods?: string | string[];
-  /** URL pattern to match against. Supports find-my-way route patterns. */
+  /**
+   * URL pattern to match against. Supports find-my-way route patterns.
+   * Under a mount prefix, iff() matches it relative to the mount point or as a
+   * full path (req.baseUrl + req.url, req.originalUrl); unless() relative only.
+   */
   url: string;
   /** Optional version constraint for the route. */
   version?: string;
