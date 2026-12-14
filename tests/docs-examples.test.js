@@ -1,4 +1,4 @@
-/* global describe, it, before, after */
+const { describe, it, before, after } = require('node:test')
 /**
  * Comprehensive test suite for all examples in docs/README.md
  * Validates each code snippet and real-world example
