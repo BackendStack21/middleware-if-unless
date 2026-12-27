@@ -120,27 +120,362 @@ describe('middleware-if-unless', () => {
   })
 
   describe('router cache', () => {
-    it('should not reuse a cached router for arrays sharing length, first and last endpoints', () => {
-      const factory = require('../index')()
-      let hits = 0
-      const auth = (req, res, next) => {
-        hits += 1
+    const iu = require('../index')
+    const req = (url, method = 'GET', headers = {}) => ({ url, method, headers })
+    const makeCounter = () => {
+      const mw = (req, res, next) => {
+        mw.hits += 1
         return next()
       }
-      const req = (url) => ({ url, method: 'GET', headers: {} })
+      mw.hits = 0
+      return mw
+    }
+    const check = (guarded, mw, r) => {
+      mw.hits = 0
+      guarded(r, {}, () => {})
+      return mw.hits
+    }
+
+    it('should not reuse a cached router for arrays sharing length, first and last endpoints', () => {
+      const factory = iu()
+      const auth = makeCounter()
 
       // both arrays map to the same legacy cache key "3|/health|/status"
       factory(auth).unless(['/health', '/admin', '/status'])
       const guarded = factory(auth).unless(['/health', '/public', '/status'])
 
       // /admin is not excluded by the second array: middleware must run
-      guarded(req('/admin'), {}, () => {})
-      expect(hits).to.equal(1)
+      expect(check(guarded, auth, req('/admin'))).to.equal(1)
 
       // /public is excluded by the second array: middleware must be skipped
-      hits = 0
-      guarded(req('/public'), {}, () => {})
-      expect(hits).to.equal(0)
+      expect(check(guarded, auth, req('/public'))).to.equal(0)
+    })
+
+    // GHSA-fj6c-fjxh-c45p: identity-keyed caches must not serve stale routes
+    // when endpoint or routerOpts objects are reused and mutated.
+    it('should not reuse stale normalized endpoints when an endpoint url is mutated', () => {
+      const noop = (req, res, next) => next()
+
+      // Mutated url across separate factories (unless)
+      const ep = { url: '/admin', methods: ['GET'] }
+      iu()(noop).unless([ep])
+      ep.url = '/public'
+      const auth1 = makeCounter()
+      const guardedUnless = iu()(auth1).unless([ep])
+      expect(check(guardedUnless, auth1, req('/admin'))).to.equal(1)
+      expect(check(guardedUnless, auth1, req('/public'))).to.equal(0)
+
+      // Mutated url through iff() and { endpoints } object form
+      const epIff = { url: '/public', methods: ['GET'] }
+      iu()(noop).iff({ endpoints: [epIff] })
+      epIff.url = '/admin'
+      const auth2 = makeCounter()
+      const guardedIff = iu()(auth2).iff({ endpoints: [epIff] })
+      expect(check(guardedIff, auth2, req('/admin'))).to.equal(1)
+      expect(check(guardedIff, auth2, req('/public'))).to.equal(0)
+
+      // Mutating an endpoint on a shared factory must not poison fresh objects
+      const shared = iu()
+      const epShared = { url: '/admin', methods: ['GET'] }
+      shared(noop).unless([epShared])
+      epShared.url = '/public'
+      shared(noop).unless([epShared])
+      const auth3 = makeCounter()
+      const freshGuard = shared(auth3).unless([{ url: '/public', methods: ['GET'] }])
+      expect(check(freshGuard, auth3, req('/admin'))).to.equal(1)
+      expect(check(freshGuard, auth3, req('/public'))).to.equal(0)
+    })
+
+    it('should handle mutated endpoint methods, version, and updateParams', () => {
+      const factory = iu()
+
+      // Reassigned methods on a shared factory
+      const epReassign = { url: '/resource', methods: ['GET'] }
+      const auth1 = makeCounter()
+      const guardBefore = factory(auth1).unless([epReassign])
+      epReassign.methods = ['POST']
+      const auth2 = makeCounter()
+      const guardAfter = factory(auth2).unless([epReassign])
+      expect(check(guardAfter, auth2, req('/resource', 'GET'))).to.equal(1)
+      expect(check(guardAfter, auth2, req('/resource', 'POST'))).to.equal(0)
+      expect(check(guardBefore, auth1, req('/resource', 'GET'))).to.equal(0)
+
+      // In-place methods mutation (push and splice) without reassignment
+      const epInPlace = { url: '/items', methods: ['POST'] }
+      const auth3 = makeCounter()
+      const guardInitial = factory(auth3).unless([epInPlace])
+      epInPlace.methods.push('PUT')
+      const auth4 = makeCounter()
+      const guardPushed = factory(auth4).unless([epInPlace])
+      expect(check(guardPushed, auth4, req('/items', 'GET'))).to.equal(1)
+      expect(check(guardPushed, auth4, req('/items', 'POST'))).to.equal(0)
+      expect(check(guardPushed, auth4, req('/items', 'PUT'))).to.equal(0)
+      expect(check(guardInitial, auth3, req('/items', 'PUT'))).to.equal(1)
+
+      epInPlace.methods.splice(0, 1)
+      const auth5 = makeCounter()
+      const guardSpliced = factory(auth5).unless([epInPlace])
+      expect(check(guardSpliced, auth5, req('/items', 'POST'))).to.equal(1)
+      expect(check(guardSpliced, auth5, req('/items', 'PUT'))).to.equal(0)
+
+      // Mutated version on a shared factory
+      const epVersion = { url: '/v', methods: ['GET'] }
+      factory((req, res, next) => next()).unless([epVersion])
+      epVersion.version = '2.x'
+      const auth6 = makeCounter()
+      const guardVersion = factory(auth6).unless([epVersion])
+      expect(check(guardVersion, auth6, req('/v'))).to.equal(1)
+      expect(check(guardVersion, auth6, req('/v', 'GET', { 'accept-version': '1.0.0' }))).to.equal(1)
+      expect(check(guardVersion, auth6, req('/v', 'GET', { 'accept-version': '2.0.0' }))).to.equal(0)
+
+      // Mutated updateParams both directions on a shared factory
+      const epParams = { url: '/users/:id', methods: ['GET'], updateParams: false }
+      factory((req, res, next) => next()).iff([epParams])
+      epParams.updateParams = true
+      const rTrue = req('/users/42')
+      factory((req, res, next) => next()).iff([epParams])(rTrue, {}, () => {})
+      expect(rTrue.params).to.deep.equal({ id: '42' })
+
+      epParams.updateParams = false
+      const rFalse = req('/users/42')
+      factory((req, res, next) => next()).iff([epParams])(rFalse, {}, () => {})
+      expect(rFalse.params).to.equal(undefined)
+    })
+
+    it('should not reuse stale cached routers when a shared routerOpts object is mutated', () => {
+      const noop = (req, res, next) => next()
+      const run = (factory, kind, endpoints, url) => {
+        const auth = makeCounter()
+        return check(factory(auth)[kind](endpoints), auth, req(url))
+      }
+
+      const opts = {
+        caseSensitive: false,
+        ignoreTrailingSlash: true,
+        maxParamLength: 200,
+        ignoreDuplicateSlashes: false
+      }
+      const iu1 = iu(opts)
+      // Warm every endpoint on iu1 BEFORE mutating opts
+      iu1(noop).unless(['/public'])
+      iu1(noop).unless(['/items/:id'])
+      iu1(noop).unless(['/'])
+
+      opts.caseSensitive = true
+      opts.ignoreTrailingSlash = false
+      opts.maxParamLength = 5
+      opts.ignoreDuplicateSlashes = true
+      const iu2 = iu(opts)
+      // Warm /other on iu2 BEFORE calling iu1 on /other
+      iu2(noop).unless(['/other'])
+
+      // iu2 must enforce the mutated options for both unless() and iff()
+      expect(run(iu2, 'unless', ['/public'], '/PUBLIC')).to.equal(1)
+      expect(run(iu2, 'unless', ['/public'], '/public/')).to.equal(1)
+      expect(run(iu2, 'unless', ['/public'], '/public')).to.equal(0)
+      expect(run(iu2, 'unless', ['/public'], '//public')).to.equal(0)
+      expect(run(iu2, 'unless', ['/items/:id'], '/items/123456')).to.equal(1)
+      expect(run(iu2, 'unless', ['/'], '//')).to.equal(0)
+      expect(run(iu2, 'iff', ['/public'], '/PUBLIC')).to.equal(0)
+      expect(run(iu2, 'iff', ['/public'], '/public/')).to.equal(0)
+
+      // iu1 must keep the options snapshotted when it was created
+      expect(run(iu1, 'unless', ['/other'], '/OTHER')).to.equal(0)
+      expect(run(iu1, 'unless', ['/other'], '/other/')).to.equal(0)
+      expect(run(iu1, 'unless', ['/public'], '//public')).to.equal(1)
+      expect(run(iu1, 'unless', ['/items/:id'], '/items/123456')).to.equal(0)
+      expect(run(iu1, 'unless', ['/'], '//')).to.equal(1)
+      expect(run(iu1, 'iff', ['/other'], '/OTHER')).to.equal(1)
+      expect(run(iu1, 'iff', ['/other'], '/other/')).to.equal(1)
+
+      // Reverse ignoreDuplicateSlashes mutation (true -> false)
+      opts.ignoreDuplicateSlashes = false
+      const iu3 = iu(opts)
+      expect(run(iu3, 'unless', ['/public'], '//public')).to.equal(1)
+      expect(run(iu3, 'unless', ['/'], '//')).to.equal(1)
+
+      // Non-boolean falsy caseSensitive and explicit null routerOpts
+      expect(run(iu({ caseSensitive: 0 }), 'iff', ['/Secret'], '/Secret')).to.equal(1)
+      expect(run(iu({ caseSensitive: 0 }), 'iff', ['/Secret'], '/secret')).to.equal(1)
+      expect(run(iu(null), 'iff', ['/Secret'], '/secret')).to.equal(1)
+
+      // Prototype-backed ignoreDuplicateSlashes must not skip ROOT_TWIN when find-my-way ignores it
+      const protoOpts = Object.create({ ignoreDuplicateSlashes: true })
+      expect(run(iu(protoOpts), 'iff', ['/'], '//')).to.equal(1)
+    })
+
+    it('should isolate nested routerOpts.constraints mutations across factories', () => {
+      const makeStrategy = (header) => ({
+        name: 'version',
+        storage: () => {
+          const map = new Map()
+          return {
+            get: (v) => map.get(v) || null,
+            set: (v, store) => map.set(v, store)
+          }
+        },
+        deriveConstraint: (r) => r.headers[header],
+        mustMatchWhenDerived: true
+      })
+
+      const opts = { constraints: { version: makeStrategy('x-v1') } }
+      const iu1 = iu(opts)
+
+      // Mutate constraints map and strategy after iu1 was created
+      opts.constraints.version = makeStrategy('x-v2')
+      const iu2 = iu(opts)
+
+      const auth1 = makeCounter()
+      const guard1 = iu1(auth1).iff([{ url: '/a', version: '1' }])
+      expect(check(guard1, auth1, req('/a', 'GET', { 'x-v1': '1' }))).to.equal(1)
+      expect(check(guard1, auth1, req('/a', 'GET', { 'x-v2': '1' }))).to.equal(0)
+
+      const auth2 = makeCounter()
+      const guard2 = iu2(auth2).iff([{ url: '/a', version: '1' }])
+      expect(check(guard2, auth2, req('/a', 'GET', { 'x-v1': '1' }))).to.equal(0)
+      expect(check(guard2, auth2, req('/a', 'GET', { 'x-v2': '1' }))).to.equal(1)
+    })
+
+    it('should isolate router caches per factory and handle inherited, circular, and toJSON endpoints', () => {
+      const findMyWay = require('find-my-way')
+      const noop = (req, res, next) => next()
+
+      // Same routerOpts with different routerFactory must not share cache entries
+      const sharedOpts = {}
+      let builds1 = 0
+      let builds2 = 0
+      const f1 = iu(sharedOpts, (opts) => {
+        builds1 += 1
+        return findMyWay(opts)
+      })
+      const f2 = iu(sharedOpts, (opts) => {
+        builds2 += 1
+        return findMyWay(opts)
+      })
+      f1(noop).unless(['/a'])
+      f1(noop).unless([{ url: '/a', methods: 'GET' }]) // cache hit within same factory
+      f2(noop).unless(['/a'])
+      expect(builds1).to.equal(1)
+      expect(builds2).to.equal(1)
+
+      // Prototype-backed endpoint objects and prototype mutation must not collide
+      const factory = iu()
+      const proto = { url: '/admin', methods: ['GET'] }
+      const ep1 = Object.create(proto)
+      const ep2 = Object.create({ url: '/public', methods: ['GET'] })
+      factory(noop).unless([ep1])
+      const auth1 = makeCounter()
+      const guardedInherited = factory(auth1).unless([ep2])
+      expect(check(guardedInherited, auth1, req('/admin'))).to.equal(1)
+      expect(check(guardedInherited, auth1, req('/public'))).to.equal(0)
+
+      proto.url = '/other'
+      const auth2 = makeCounter()
+      const guardedMutatedProto = factory(auth2).unless([ep1])
+      expect(check(guardedMutatedProto, auth2, req('/admin'))).to.equal(1)
+      expect(check(guardedMutatedProto, auth2, req('/other'))).to.equal(0)
+
+      // Genuinely circular endpoint (without toJSON) must not throw
+      const circular = { url: '/secret', methods: ['GET'] }
+      circular.self = circular
+      const auth3 = makeCounter()
+      const guardedCircular = factory(auth3).iff([circular])
+      expect(check(guardedCircular, auth3, req('/secret'))).to.equal(1)
+      expect(check(guardedCircular, auth3, req('/public'))).to.equal(0)
+
+      // Custom toJSON() spoofing an already-cached endpoint must not collide
+      factory(noop).iff([{ url: '/public', methods: ['GET'] }])
+      const spoofed = {
+        url: '/secret',
+        methods: ['GET'],
+        toJSON: () => ({ url: '/public', methods: ['GET'] })
+      }
+      const auth4 = makeCounter()
+      const guardedSpoofed = factory(auth4).iff([spoofed])
+      expect(check(guardedSpoofed, auth4, req('/secret'))).to.equal(1)
+      expect(check(guardedSpoofed, auth4, req('/public'))).to.equal(0)
+    })
+
+    it('should bypass caching for non-string url, version, or methods without colliding', () => {
+      const noop = (req, res, next) => next()
+      let builds = 0
+      const customFactory = () => {
+        builds += 1
+        const entries = []
+        return {
+          on: (methods, url, optsOrHandler, maybeHandler) => {
+            const handler = maybeHandler || optsOrHandler
+            const version = maybeHandler ? optsOrHandler.constraints.version : undefined
+            entries.push({ methods, url, version, handler })
+          },
+          lookup: (r, res) => {
+            for (const e of entries) {
+              const urlOk = e.url instanceof RegExp ? e.url.test(r.url) : e.url === r.url
+              const methodOk = e.methods.some((m) => m instanceof RegExp ? m.test(r.method) : m === r.method)
+              const versionOk = e.version instanceof RegExp ? e.version.test(r.headers.v || '') : true
+              if (urlOk && methodOk && versionOk) return e.handler(r, res, {})
+            }
+            return false
+          }
+        }
+      }
+
+      const customIu = iu({}, customFactory)
+
+      // Distinct RegExp urls both serialize to "{}" in JSON.stringify
+      customIu(noop).unless([{ url: /^\/admin/ }])
+      const auth1 = makeCounter()
+      const guardUrl = customIu(auth1).unless([{ url: /^\/public/ }])
+      expect(check(guardUrl, auth1, req('/admin'))).to.equal(1)
+      expect(check(guardUrl, auth1, req('/public'))).to.equal(0)
+
+      // Distinct RegExp versions must not collide
+      customIu(noop).iff([{ url: '/v', version: /^1/ }])
+      const auth2 = makeCounter()
+      const guardVersion = customIu(auth2).iff([{ url: '/v', version: /^2/ }])
+      expect(check(guardVersion, auth2, req('/v', 'GET', { v: '1' }))).to.equal(0)
+      expect(check(guardVersion, auth2, req('/v', 'GET', { v: '2' }))).to.equal(1)
+
+      // Distinct RegExp methods must not collide
+      customIu(noop).iff([{ url: '/m', methods: [/^GET$/] }])
+      const auth3 = makeCounter()
+      const guardMethod = customIu(auth3).iff([{ url: '/m', methods: [/^POST$/] }])
+      expect(check(guardMethod, auth3, req('/m', 'GET'))).to.equal(0)
+      expect(check(guardMethod, auth3, req('/m', 'POST'))).to.equal(1)
+
+      expect(builds).to.equal(6)
+    })
+
+    it('should not collide in routes map when version and path contain spaces', () => {
+      const auth = makeCounter()
+      const guarded = iu()(auth).iff([
+        { url: '/a /b', methods: ['GET'], version: '1.0.0' },
+        { url: '/b', methods: ['GET'], version: '1.0.0 /a' }
+      ])
+      expect(check(guarded, auth, req('/b', 'GET', { 'accept-version': '1.0.0' }))).to.equal(1)
+      expect(check(guarded, auth, req('/a%20/b', 'GET', { 'accept-version': '1.0.0' }))).to.equal(1)
+    })
+
+    it('should enforce updated endpoint config end-to-end on Express 5 (GHSA-fj6c-fjxh-c45p PoC)', async () => {
+      const express = require('express')
+      const ep = { url: '/admin', methods: ['GET'] }
+      const noop = (req, res, next) => next()
+      iu()(noop).unless([ep])
+      ep.url = '/public'
+
+      const app = express()
+      const auth = (req, res) => res.status(401).end('AUTH REQUIRED')
+      app.use(iu()(auth).unless([ep]))
+      app.get('/admin', (req, res) => res.end('ADMIN DATA'))
+      app.get('/public', (req, res) => res.end('PUBLIC'))
+
+      const adminRes = await request(app).get('/admin')
+      expect(adminRes.status).to.equal(401)
+      expect(adminRes.text).to.equal('AUTH REQUIRED')
+
+      const publicRes = await request(app).get('/public')
+      expect(publicRes.status).to.equal(200)
+      expect(publicRes.text).to.equal('PUBLIC')
     })
   })
 

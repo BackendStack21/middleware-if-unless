@@ -295,58 +295,61 @@ function matchUrl ({ router, foldsParamText }, req, res, caseSensitive, isIff) {
   return isIff ? (decoded === true || raw === true) : (decoded === true && raw === true)
 }
 
-// PERF: Router cache for reusing router instances (WeakMap + Map for multi-level caching)
-const routerCache = new WeakMap()
-
-// PERF: Normalized endpoint cache to avoid re-normalizing identical endpoints
-// Maps endpoint objects to their normalized form
-const normalizedCache = new WeakMap()
-
-// PERF: Optimized endpoint normalization with caching
-// Reuses normalized endpoints to avoid repeated object creation
 function normalizeEndpoint (endpoint) {
   if (typeof endpoint === 'string') {
-    return { url: endpoint, methods: ['GET'], updateParams: false }
-  }
-
-  // Check if we've already normalized this endpoint object
-  if (typeof endpoint === 'object' && endpoint !== null) {
-    const cached = normalizedCache.get(endpoint)
-    if (cached) return cached
-
-    const normalized = {
-      methods: endpoint.methods || ['GET'],
-      url: endpoint.url,
-      version: endpoint.version,
-      updateParams: endpoint.updateParams || false
-    }
-
-    // Cache the normalized form for future use
-    normalizedCache.set(endpoint, normalized)
-    return normalized
+    return { url: endpoint, methods: ['GET'], version: undefined, updateParams: false }
   }
 
   return {
-    methods: endpoint.methods || ['GET'],
     url: endpoint.url,
+    methods: [].concat(endpoint.methods || ['GET']),
     version: endpoint.version,
-    updateParams: endpoint.updateParams || false
+    updateParams: Boolean(endpoint.updateParams)
   }
 }
 
+function endpointCacheKey (normalized) {
+  for (const { url, methods, version } of normalized) {
+    if (typeof url !== 'string') return null
+    if (version !== undefined && typeof version !== 'string') return null
+    for (const method of methods) {
+      if (typeof method !== 'string') return null
+    }
+  }
+  return JSON.stringify(normalized)
+}
+
 module.exports = function (routerOpts = {}, routerFactory = require('find-my-way')) {
-  // Case-insensitive unless explicitly disabled
-  const caseSensitive = routerOpts.caseSensitive ?? false
+  // Snapshot options at factory creation so later mutations to the caller's
+  // object cannot change this factory or poison caches of other factories
+  const opts = { ...routerOpts }
+  if (opts.constraints && typeof opts.constraints === 'object') {
+    const constraints = {}
+    for (const [key, strategy] of Object.entries(opts.constraints)) {
+      const proto = strategy && typeof strategy === 'object' ? Object.getPrototypeOf(strategy) : null
+      const isPlain = strategy && typeof strategy === 'object' && (proto === Object.prototype || proto === null)
+      constraints[key] = isPlain ? { ...strategy } : strategy
+    }
+    opts.constraints = constraints
+  }
+  // Case-insensitive unless explicitly disabled (strict boolean for find-my-way)
+  const caseSensitive = Boolean(opts.caseSensitive)
   // Trailing slashes are tolerated through twin routes unless explicitly disabled
-  const slashTwins = routerOpts.ignoreTrailingSlash !== false
+  const slashTwins = opts.ignoreTrailingSlash !== false
+  const maxParamLength = opts.maxParamLength ?? DEFAULT_MAX_PARAM_LENGTH
+  const ignoreDuplicateSlashes = Boolean(opts.ignoreDuplicateSlashes)
+  // Per-factory cache so distinct factories never share routers across
+  // mutated routerOpts objects or different routerFactory implementations
+  const entryCache = new Map()
 
   // Builds the router matching the normalized endpoints
   function buildEntry (normalized) {
     const router = routerFactory({
-      ...routerOpts,
+      ...opts,
       caseSensitive,
       ignoreTrailingSlash: false,
-      maxParamLength: routerOpts.maxParamLength ?? DEFAULT_MAX_PARAM_LENGTH,
+      ignoreDuplicateSlashes,
+      maxParamLength,
       defaultRoute: defaultHandler,
       onBadUrl: badUrlHandler,
       onMaxParamLength: failClosedHandler
@@ -360,7 +363,7 @@ module.exports = function (routerOpts = {}, routerFactory = require('find-my-way
     const addRoute = (method, url, version, updateParams, written) => {
       const { path, key, paramText } = parseRoute(url, caseSensitive)
       foldsParamText = foldsParamText || (paramText && !caseSensitive)
-      const id = `${method} ${version || ''} ${key}`
+      const id = JSON.stringify([method, version || '', key])
       const route = routes.get(id)
       const ambiguous = !written && url === ROOT_TWIN
       if (!route) {
@@ -380,7 +383,7 @@ module.exports = function (routerOpts = {}, routerFactory = require('find-my-way
     for (const { methods, url, version, updateParams } of normalized) {
       // SECURITY: host routers answer HEAD with the GET handler, so a
       // GET route must also match HEAD or the guard is skipped for it
-      const methodSet = new Set([].concat(methods))
+      const methodSet = new Set(methods)
       if (methodSet.has('GET')) methodSet.add('HEAD')
 
       const paths = typeof url === 'string' ? expandOptionalParam(url) : null
@@ -398,7 +401,7 @@ module.exports = function (routerOpts = {}, routerFactory = require('find-my-way
             addRoute(method, variant, version, updateParams, index === 0)
             const twin = slashTwins ? trailingSlashTwin(variant) : null
             // find-my-way reads '//' as '/' with ignoreDuplicateSlashes
-            if (twin === ROOT_TWIN && routerOpts.ignoreDuplicateSlashes) return
+            if (twin === ROOT_TWIN && ignoreDuplicateSlashes) return
             if (twin !== null) addRoute(method, twin, version, updateParams, false)
           })
         }
@@ -462,24 +465,15 @@ module.exports = function (routerOpts = {}, routerFactory = require('find-my-way
       const endpoints = Array.isArray(options) ? options : options.endpoints
 
       if (endpoints && endpoints.length > 0) {
-        // PERF: Try to get cached router first
-        let cache = routerCache.get(routerOpts)
-        if (!cache) {
-          cache = new Map()
-          routerCache.set(routerOpts, cache)
-        }
-
-        // Cache key must serialize the full endpoint list: partial keys
-        // collide and silently reuse a router built for different routes
-        const cacheKey = JSON.stringify(endpoints)
-        entry = cache.get(cacheKey)
+        // Normalize from current values before keying so mutated endpoint
+        // objects, inherited properties, or custom toJSON() cannot collide
+        const normalized = Array.from(endpoints, normalizeEndpoint)
+        const cacheKey = endpointCacheKey(normalized)
+        entry = cacheKey !== null ? entryCache.get(cacheKey) : null
 
         if (!entry) {
-          // PERF: Normalize and register routes with optimized normalization
-          // Reuses normalized endpoints from cache when possible
-          const normalized = endpoints.map(normalizeEndpoint)
           entry = buildEntry(normalized)
-          cache.set(cacheKey, entry)
+          if (cacheKey !== null) entryCache.set(cacheKey, entry)
         }
       }
 
